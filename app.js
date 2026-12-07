@@ -275,6 +275,12 @@ const Store = {
       w.like = Number(w.like) || 0;
       if (typeof w.style !== 'string') w.style = '';
     });
+    // 布料/辅料手动排序：老数据按当前顺序补齐 order（已存在的保留不动）
+    ['fabrics', 'notions'].forEach(coll => {
+      (this.state[coll] || []).forEach((it, i) => {
+        if (typeof it.order !== 'number') it.order = i;
+      });
+    });
     // 老数据可能没有 machine 字段，补默认（image 留空，渲染时自动加版本号获取最新图）
     if (!this.state.machine) this.state.machine = { name: '瓜瓜小王', image: '' };
     if (!this.state.machine.name) this.state.machine.name = '瓜瓜小王';
@@ -435,6 +441,79 @@ function render() {
   $('#sideCans').textContent = total;
   const tc = $('#topCans'); if (tc) tc.textContent = total;
   window.scrollTo(0, 0);
+}
+
+/* ---------- 长按拖拽排序（布料 / 辅料） ---------- */
+let dragState = null;
+function bindDragSort() {
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || (current !== 'fabric' && current !== 'notion')) return;
+    const filtering = current === 'fabric'
+      ? Object.values(fabricFilter).some(Boolean)
+      : Object.values(notionFilter).some(Boolean);
+    if (filtering) return; // 筛选中禁用拖拽，避免顺序错乱
+    const t = e.touches[0];
+    if (t.target.closest('button, a, input, select')) return;
+    const card = t.target.closest('.grid[data-sort] .card[data-sort-id]');
+    if (!card) return;
+    dragState = {
+      card, grid: card.parentElement, coll: card.parentElement.dataset.sort,
+      x0: t.clientX, y0: t.clientY, active: false,
+      usedUp: card.classList.contains('used-up'), timer: null,
+    };
+    dragState.timer = setTimeout(() => {
+      if (!dragState) return;
+      dragState.active = true;
+      card.classList.add('sort-dragging');
+      if (navigator.vibrate) { try { navigator.vibrate(30); } catch (_) {} }
+      toast('拖动调整顺序，松手保存');
+    }, 500);
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!dragState) return;
+    const t = e.touches[0];
+    if (!dragState.active) {
+      if (Math.max(Math.abs(t.clientX - dragState.x0), Math.abs(t.clientY - dragState.y0)) > 8) {
+        clearTimeout(dragState.timer); dragState = null; // 判定为滚动，取消拖拽
+      }
+      return;
+    }
+    e.preventDefault(); // 激活后阻止页面滚动
+    const { grid, card } = dragState;
+    const same = [...grid.querySelectorAll('.card[data-sort-id]')]
+      .filter(c => c.classList.contains('used-up') === dragState.usedUp); // 只在同组内移动，保留用完沉底
+    let nearest = null, best = Infinity;
+    for (const c of same) {
+      if (c === card) continue;
+      const r = c.getBoundingClientRect();
+      const d = Math.pow(r.left + r.width / 2 - t.clientX, 2) + Math.pow(r.top + r.height / 2 - t.clientY, 2);
+      if (d < best) { best = d; nearest = c; }
+    }
+    if (nearest) {
+      const r = nearest.getBoundingClientRect();
+      const after = t.clientY > r.top + r.height / 2 ||
+        (Math.abs(t.clientY - (r.top + r.height / 2)) <= r.height / 2 && t.clientX > r.left + r.width / 2);
+      grid.insertBefore(card, after ? nearest.nextSibling : nearest);
+    } else if (same.length && same[same.length - 1] !== card) {
+      grid.insertBefore(card, same[same.length - 1].nextSibling);
+    }
+  }, { passive: false });
+
+  const endDrag = () => {
+    if (!dragState) return;
+    clearTimeout(dragState.timer);
+    if (!dragState.active) { dragState = null; return; }
+    const { grid, coll, card } = dragState;
+    card.classList.remove('sort-dragging');
+    const ids = [...grid.querySelectorAll('.card[data-sort-id]')].map(c => c.dataset.sortId);
+    ids.forEach((id, i) => { const it = (Store.state[coll] || []).find(x => x.id === id); if (it) it.order = i; });
+    dragState = null;
+    Store.save();
+    toast('顺序已保存');
+  };
+  document.addEventListener('touchend', endDrag, { passive: true });
+  document.addEventListener('touchcancel', endDrag, { passive: true });
 }
 
 let _docBound = false;
@@ -726,6 +805,9 @@ function drawInspiration() {
 }
 
 /* ============================ 布料 ============================ */
+// 布料/辅料排序：先用完沉底，组内按手动 order
+const orderSort = (a, b) => (a.usedUp ? 1 : 0) - (b.usedUp ? 1 : 0) || (a.order || 0) - (b.order || 0);
+
 function renderFabric() {
   const s = Store.state;
   const materials = [...new Set(s.fabrics.map(f => f.material))].filter(Boolean);
@@ -735,12 +817,12 @@ function renderFabric() {
     (!fabricFilter.material || f.material === fabricFilter.material) &&
     (!fabricFilter.color || f.color === fabricFilter.color) &&
     (!fabricFilter.style || f.style === fabricFilter.style)
-  ).sort((a, b) => (a.usedUp ? 1 : 0) - (b.usedUp ? 1 : 0));
+  ).sort(orderSort);
 
   const opt = (arr, v) => ['<option value="">全部</option>', ...arr.map(x => `<option value="${esc(x)}" ${v === x ? 'selected' : ''}>${esc(x)}</option>`)].join('');
 
   const cards = list.length ? list.map(f => `
-    <div class="card ${f.usedUp ? 'used-up' : ''}">
+    <div class="card ${f.usedUp ? 'used-up' : ''}" data-sort-id="${f.id}">
       <div class="card-img">${f.image ? `<img src="${f.image}"/>` : '🧵'}</div>
       <div class="card-body">
         <h3>${esc(f.name)}</h3>
@@ -774,7 +856,8 @@ function renderFabric() {
     <div class="fgroup"><label>风格</label><select id="fStyle">${opt(styles, fabricFilter.style)}</select></div>
     <button class="btn ghost small" id="fClear">清除筛选</button>
   </div>
-  <div class="grid">${cards}</div>`;
+  <div class="sort-tip">☝️ 长按卡片可拖动排序</div>
+  <div class="grid" data-sort="fabrics">${cards}</div>`;
 }
 
 /* ============================ 辅料 ============================ */
@@ -782,11 +865,11 @@ function renderNotion() {
   const s = Store.state;
   const cats = [...new Set(s.notions.map(n => n.category))].filter(Boolean);
   const list = s.notions.filter(n => (!notionFilter.category || n.category === notionFilter.category))
-    .sort((a, b) => (a.usedUp ? 1 : 0) - (b.usedUp ? 1 : 0));
+    .sort(orderSort);
   const opt = (arr, v) => ['<option value="">全部</option>', ...arr.map(x => `<option value="${esc(x)}" ${v === x ? 'selected' : ''}>${esc(x)}</option>`)].join('');
 
   const cards = list.length ? list.map(n => `
-    <div class="card ${n.usedUp ? 'used-up' : ''}">
+    <div class="card ${n.usedUp ? 'used-up' : ''}" data-sort-id="${n.id}">
       <div class="card-img">${n.image ? `<img src="${n.image}"/>` : '📎'}</div>
       <div class="card-body">
         <h3>${esc(n.name)} <span class="price">${fmtMoney(n.price)}</span></h3>
@@ -809,7 +892,8 @@ function renderNotion() {
     <div class="fgroup"><label>类别</label><select id="nCat">${opt(cats, notionFilter.category)}</select></div>
     <button class="btn ghost small" id="nClear">清除筛选</button>
   </div>
-  <div class="grid">${cards}</div>`;
+  <div class="sort-tip">☝️ 长按卡片可拖动排序</div>
+  <div class="grid" data-sort="notions">${cards}</div>`;
 }
 
 /* ============================ 教程 ============================ */
@@ -1004,7 +1088,7 @@ function truncText(ctx, text, maxW) {
 // type: 'fabric' | 'work' —— 用 Canvas 绘制一张分享长图并弹预览
 async function generateShareImage(type) {
   const isFabric = type === 'fabric';
-  const items = isFabric ? Store.state.fabrics : Store.state.works;
+  const items = isFabric ? Store.state.fabrics.slice().sort(orderSort) : Store.state.works;
   if (!items || !items.length) return toast(isFabric ? '还没有布料可分享' : '还没有作品可分享');
 
   const title = '兔子的缝纫空间';
@@ -1380,7 +1464,7 @@ const modalSave = {
     const valid = rows.filter(r => r.color || r.material || r.size || r.price);
     const list = valid.length ? valid : [rows[0] || { color: '', material: '', size: '', price: '' }];
     list.forEach(sp => {
-      Store.state.fabrics.unshift({ id: uid(), name: v.name, image: v.image, material: sp.material, color: sp.color, style: v.style, size: sp.size, price: sp.price, channel: v.channel, link: v.link, date: todayStr(), usedUp: false });
+      Store.state.fabrics.unshift({ id: uid(), name: v.name, image: v.image, material: sp.material, color: sp.color, style: v.style, size: sp.size, price: sp.price, channel: v.channel, link: v.link, date: todayStr(), usedUp: false, order: -1 });
     });
     Store.save(); closeModal(); toast(`已添加 ${list.length} 条布料 🧵`); render();
   },
@@ -1408,7 +1492,7 @@ const modalSave = {
     const valid = rows.filter(r => r.color || r.size || r.price);
     const list = valid.length ? valid : [rows[0] || { color: '', count: 1, size: '', price: '' }];
     list.forEach(sp => {
-      Store.state.notions.unshift({ id: uid(), name: v.name, image: v.image, category: v.category, count: sp.count, size: sp.size, price: sp.price, channel: v.channel, link: v.link, date: todayStr(), usedUp: false });
+      Store.state.notions.unshift({ id: uid(), name: v.name, image: v.image, category: v.category, count: sp.count, size: sp.size, price: sp.price, channel: v.channel, link: v.link, date: todayStr(), usedUp: false, order: -1 });
     });
     Store.save(); closeModal(); toast(`已添加 ${list.length} 条辅料 📎`); render();
   },
@@ -1972,6 +2056,7 @@ function finishBoot() {
   document.body.classList.toggle('cloud-on', CLOUD);
   if (Store.state.rabbit.checkIn && !Store.state.rabbit.checkOut) startLiveTimer();
   setupAvatar();
+  bindDragSort();
   render();
   renderSyncStatus();
   // 离开/切后台/关页面时自动同步一次云端，进一步降低“关站前没存上”的丢失风险
