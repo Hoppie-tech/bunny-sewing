@@ -285,6 +285,7 @@ const Store = {
   save() {
     const ts = new Date().toISOString();
     this._updatedAt = ts; // 记录本次写入时间，实时同步据此判断新旧
+    saveSnapshot('编辑自动留底', false); // 每次编辑留一份本机快照（内部节流：10 分钟内内容未变则跳过）
     if (CLOUD) {
       if (!this._cloudLoaded) return; // 尚未成功从云端加载，禁止用空状态覆盖云端数据
       // 1) 先写本机兜底（同步持久化，刷新/弱网/切后台也不丢）
@@ -315,6 +316,78 @@ const Store = {
   },
   async reset() { const db = await this._db(); if (db) await idbDel(db, KEY); else localStorage.removeItem(KEY); this.seed(); this.ensureDaily(); },
 };
+
+/* ---------- 本机多版本快照（独立于主数据，防止误覆盖/清缓存/旧快照盖新数据） ---------- */
+// 快照单独放在 IndexedDB 的 bunny_snapshots 键里，与主数据 KEY 完全隔离；读写失败一律静默，绝不影响主流程。
+const SNAP_KEY = 'bunny_snapshots';
+const SNAP_MAX = 8; // 最多保留份数
+const SNAP_MIN_GAP_MS = 10 * 60 * 1000; // 自动快照最小间隔 10 分钟，避免频繁写入大对象
+
+async function _snapRead() {
+  try {
+    const db = await Store._db();
+    if (!db) return [];
+    const raw = await idbGet(db, SNAP_KEY);
+    return Array.isArray(raw) ? raw : [];
+  } catch (_) { return []; }
+}
+async function _snapWrite(list) {
+  try {
+    const db = await Store._db();
+    if (!db) return false;
+    await idbSet(db, SNAP_KEY, list.slice(0, SNAP_MAX));
+    return true;
+  } catch (_) { return false; }
+}
+// 存一份快照。label 为说明文字；force=true 时忽略节流（登录前/导入前/恢复前强制留底）
+async function saveSnapshot(label, force) {
+  try {
+    if (isEmptyState(Store.state)) return false; // 空数据不存，避免无意义快照
+    const list = await _snapRead();
+    const now = Date.now();
+    const last = list[0];
+    const sig = JSON.stringify(Store.state);
+    // 自动快照：10 分钟内且内容未变则跳过；强制快照（force）总是存
+    if (!force && last && (now - last.time) < SNAP_MIN_GAP_MS && last.sig === sig) return false;
+    const item = {
+      id: String(now) + '_' + Math.random().toString(36).slice(2, 7),
+      time: now,
+      label: label || '自动快照',
+      count: (Store.state.works || []).length + (Store.state.fabrics || []).length + (Store.state.notions || []).length,
+      sig,
+      state: JSON.parse(JSON.stringify(Store.state)),
+    };
+    const next = [item].concat(list.filter(x => x.sig !== sig)).slice(0, SNAP_MAX); // 去掉内容完全相同的旧快照
+    return await _snapWrite(next);
+  } catch (_) { return false; }
+}
+// 登录/加载前保护：如果本机当前有数据，强制留一份快照再让 load() 覆盖；返回是否留下
+async function snapshotBeforeLoad(tag) {
+  try {
+    if (isEmptyState(Store.state)) return false;
+    return await saveSnapshot(tag || '打开前自动留底', true);
+  } catch (_) { return false; }
+}
+async function listSnapshots() { return await _snapRead(); }
+async function restoreSnapshot(id) {
+  try {
+    const list = await _snapRead();
+    const item = list.find(x => x.id === id);
+    if (!item || !item.state) return false;
+    await saveSnapshot('恢复前自动留底', true); // 回滚可逆：先把当前状态也存一份
+    Store.state = Object.assign(DEFAULT_STATE(), JSON.parse(JSON.stringify(item.state)));
+    Store.normalize();
+    Store._updatedAt = new Date().toISOString();
+    await Store._persistLocal(Store._updatedAt);
+    return true;
+  } catch (_) { return false; }
+}
+async function deleteSnapshot(id) {
+  try {
+    const list = await _snapRead();
+    return await _snapWrite(list.filter(x => x.id !== id));
+  } catch (_) { return false; }
+}
 
 /* ---------- 统计计算 ---------- */
 function computeStats() {
@@ -474,13 +547,41 @@ function bindSection() {
       },
       'cloud-signout': () => switchAccount(false),
       'cloud-sync': () => forceCloudSync(),
+      // 填写+下拉选择
+      'combo-toggle': () => {
+        const wrap = t.closest('.combo-wrap'); if (!wrap) return;
+        const menu = $('.combo-menu', wrap); if (!menu) return;
+        const willOpen = menu.hidden;
+        $$('.combo-menu').forEach(m => { if (m !== menu) m.hidden = true; });
+        menu.hidden = !willOpen;
+      },
+      'combo-pick': () => {
+        const wrap = t.closest('.combo-wrap'); if (!wrap) return;
+        const inp = $('.combo-input', wrap);
+        if (inp) { inp.value = t.dataset.val || ''; inp.focus(); }
+        const menu = $('.combo-menu', wrap); if (menu) menu.hidden = true;
+      },
       // 左上角头像：点击弹出账号菜单
       'avatar-menu': () => openAvatarMenu(t),
       'avatar-switch': () => switchAccount(true),
       'avatar-signout': () => switchAccount(false),
       'avatar-export': () => exportData(),
       'avatar-import': () => importData(),
+      'avatar-history': () => openSnapshotHistory(),
+      'snap-restore': () => restoreFromHistory(t.dataset.id),
+      'snap-delete': () => deleteFromHistory(t.dataset.id),
     }[a] || (() => {}))();
+  });
+  // 点击 combo 外部收起下拉；点输入框本身也收起，避免遮挡填写
+  document.addEventListener('click', (e) => {
+    const wrap = e.target.closest('.combo-wrap');
+    if (wrap) {
+      if (e.target.classList.contains('combo-input')) {
+        const m = $('.combo-menu', wrap); if (m) m.hidden = true;
+      }
+      return;
+    }
+    $$('.combo-menu').forEach(m => m.hidden = true);
   });
 }
 
@@ -1244,8 +1345,11 @@ function bindModal() {
       refreshDel();
     } else if (e.target.closest('.spec-del')) {
       const row = e.target.closest('.spec-row');
-      if (row && $$('.spec-row', box).length > 1) row.remove();
-      refreshDel();
+      if (!row || $$('.spec-row', box).length <= 1) return;
+      askConfirm('确定删除这一行规格吗？<small>删除后无法恢复</small>').then(ok => {
+        if (!ok || !row.isConnected || $$('.spec-row', box).length <= 1) return;
+        row.remove(); refreshDel();
+      });
     }
   };
 }
@@ -1379,9 +1483,10 @@ function saleAdd(id) {
   toast(isS ? '已添加一条售卖记录 💰' : '已添加一条赠出记录 🎁');
   openSaleModal(id);
 }
-function saleDel(id, idx) {
+async function saleDel(id, idx) {
   const w = Store.state.works.find(x => x.id === id);
   if (!w || !w.sales) return;
+  if (!await askConfirm('确定删除这条赠出/售卖记录吗？<small>删除后无法恢复</small>')) return;
   w.sales.splice(idx, 1);
   Store.save();
   render();
@@ -1405,13 +1510,42 @@ function platformOptions(sel) {
   return PLATFORMS.map(p => `<option ${p === sel ? 'selected' : ''}>${p}</option>`).join('');
 }
 
+/* ---------- 填写 + 下拉选择（历史值） ---------- */
+// 从现有数据中提取某类字段的历史值（去重、去空）
+function comboOptions(kind) {
+  const vals = [];
+  const push = v => { const s = String(v ?? '').trim(); if (s && !vals.includes(s)) vals.push(s); };
+  const field = (coll, key) => (Store.state[coll] || []).forEach(x => push(x && x[key]));
+  if (kind === 'fabric-style') field('fabrics', 'style');
+  if (kind === 'fabric-color') field('fabrics', 'color');
+  if (kind === 'fabric-material') field('fabrics', 'material');
+  if (kind === 'fabric-size') field('fabrics', 'size');
+  if (kind === 'notion-category') field('notions', 'category');
+  if (kind === 'notion-color') field('notions', 'color');
+  return vals;
+}
+// 输入框保持可自由填写；右侧 ▾ 展开历史值，点选即填入
+function comboInput(kind, value, placeholder, opts = {}) {
+  const id = opts.id || '';
+  const cls = opts.cls || '';
+  const vals = comboOptions(kind);
+  const menu = vals.length
+    ? vals.map(v => `<button type="button" class="combo-opt" data-action="combo-pick" data-val="${esc(v)}">${esc(v)}</button>`).join('')
+    : '<div class="combo-empty">还没有历史记录，可直接填写</div>';
+  return `<div class="combo-wrap">
+    <input ${id ? `id="${id}"` : ''} class="combo-input${cls ? ' ' + cls : ''}" value="${esc(value)}" placeholder="${esc(placeholder)}" autocomplete="off" />
+    <button type="button" class="combo-arrow" data-action="combo-toggle" title="选择已有规格" aria-label="选择已有规格">▾</button>
+    <div class="combo-menu" hidden>${menu}</div>
+  </div>`;
+}
+
 /* 规格/颜色明细行：一个链接可对应多个颜色、尺寸、价格 */
 function fabricSpecRow(sp = {}) {
   return `<div class="spec-row">
     <div class="field-row">
-      <div class="field"><input class="spec-color" placeholder="颜色" value="${esc(sp.color || '')}"></div>
-      <div class="field"><input class="spec-material" placeholder="材质" value="${esc(sp.material || '')}"></div>
-      <div class="field"><input class="spec-size" placeholder="尺寸" value="${esc(sp.size || '')}"></div>
+      <div class="field">${comboInput('fabric-color', sp.color || '', '颜色', { cls: 'spec-color' })}</div>
+      <div class="field">${comboInput('fabric-material', sp.material || '', '材质', { cls: 'spec-material' })}</div>
+      <div class="field">${comboInput('fabric-size', sp.size || '', '尺寸', { cls: 'spec-size' })}</div>
       <div class="field"><input class="spec-price" type="number" placeholder="价格" value="${esc(sp.price || '')}"></div>
       <button class="btn ghost small spec-del" type="button" title="删除该规格">✕</button>
     </div>
@@ -1420,7 +1554,7 @@ function fabricSpecRow(sp = {}) {
 function notionSpecRow(sp = {}) {
   return `<div class="spec-row">
     <div class="field-row">
-      <div class="field"><input class="spec-color" placeholder="颜色/规格" value="${esc(sp.color || '')}"></div>
+      <div class="field">${comboInput('notion-color', sp.color || '', '颜色/规格', { cls: 'spec-color' })}</div>
       <div class="field"><input class="spec-count" type="number" placeholder="数量" value="${esc(sp.count || 1)}"></div>
       <div class="field"><input class="spec-size" placeholder="尺寸" value="${esc(sp.size || '')}"></div>
       <div class="field"><input class="spec-price" type="number" placeholder="价格" value="${esc(sp.price || '')}"></div>
@@ -1445,7 +1579,7 @@ function openFabricModal(editId) {
     </div>
     <div class="field"><label>名称 *</label><input id="mName" value="${f ? esc(f.name) : ''}" placeholder="如：樱花粉雪纺" /></div>
     <div class="field-row">
-      <div class="field"><label>风格</label><input id="mStyle" value="${f ? esc(f.style) : ''}" placeholder="日系 / 法式 …" /></div>
+      <div class="field"><label>风格</label>${comboInput('fabric-style', f ? f.style : '', '日系 / 法式 …', { id: 'mStyle' })}</div>
       <div class="field"><label>购买渠道</label><select id="mChannel">${platformOptions(f ? f.channel : '')}</select></div>
     </div>
     <div class="field"><label>购买链接（选填，仅记录用）</label><input id="mLink" value="${f ? esc(f.link || '') : ''}" placeholder="粘贴购买链接，仅作记录，不会自动识别" /></div>
@@ -1472,7 +1606,7 @@ function openNotionModal(editId) {
     </div>
     <div class="field"><label>名称 *</label><input id="mName" value="${n ? esc(n.name) : ''}" placeholder="如：珍珠扣" /></div>
     <div class="field-row">
-      <div class="field"><label>类别</label><input id="mCategory" value="${n ? esc(n.category) : ''}" placeholder="扣子 / 拉链 / 花边 …" /></div>
+      <div class="field"><label>类别</label>${comboInput('notion-category', n ? n.category : '', '扣子 / 拉链 / 花边 …', { id: 'mCategory' })}</div>
       <div class="field"><label>购买渠道</label><select id="mChannel">${platformOptions(n ? n.channel : '')}</select></div>
     </div>
     <div class="field"><label>购买链接（选填，仅记录用）</label><input id="mLink" value="${n ? esc(n.link || '') : ''}" placeholder="粘贴购买链接，仅作记录，不会自动识别" /></div>
@@ -1625,9 +1759,10 @@ function useAdd(id) {
   toast('已添加一条自用记录 🏠');
   openUseModal(id);
 }
-function useDel(id, idx) {
+async function useDel(id, idx) {
   const w = Store.state.works.find(x => x.id === id);
   if (!w || !w.uses) return;
+  if (!await askConfirm('确定删除这条自用记录吗？<small>删除后无法恢复</small>')) return;
   w.uses.splice(idx, 1);
   Store.save();
   render();
@@ -1678,9 +1813,37 @@ function openRecordChooser(id) {
   `);
 }
 
+/* ---------- 删除二次确认（独立浮层，不打断正在编辑的表单） ---------- */
+function askConfirm(msg, okText = '确认删除') {
+  return new Promise(resolve => {
+    const prev = document.getElementById('confirmLayer'); if (prev) prev.remove();
+    const layer = document.createElement('div');
+    layer.id = 'confirmLayer';
+    layer.className = 'confirm-layer';
+    layer.innerHTML = `<div class="confirm-card">
+      <div class="confirm-ico">⚠️</div>
+      <div class="confirm-msg">${msg}</div>
+      <div class="confirm-ops">
+        <button type="button" class="btn ghost" data-c="0">取消</button>
+        <button type="button" class="btn confirm-danger" data-c="1">${okText}</button>
+      </div>
+    </div>`;
+    document.body.appendChild(layer);
+    const done = v => { if (layer.parentNode) layer.remove(); resolve(v); };
+    $('[data-c="0"]', layer).onclick = () => done(false);
+    $('[data-c="1"]', layer).onclick = () => done(true);
+    layer.onclick = e => { if (e.target === layer) done(false); };
+  });
+}
+
 /* ---------- 删除 ---------- */
-function delItem(coll, id) {
-  Store.state[coll] = Store.state[coll].filter(x => x.id !== id);
+async function delItem(coll, id) {
+  const LABELS = { fabrics: '布料', notions: '辅料', tutorials: '教程', works: '作品' };
+  const item = (Store.state[coll] || []).find(x => x.id === id);
+  const nm = item ? (item.name || item.title || '') : '';
+  const label = (LABELS[coll] || '这条记录') + (nm ? '「' + esc(nm) + '」' : '');
+  if (!await askConfirm('确定删除' + label + '吗？<small>删除后无法恢复</small>')) return;
+  Store.state[coll] = (Store.state[coll] || []).filter(x => x.id !== id);
   Store.save(); render(); toast('已删除');
 }
 
@@ -1965,12 +2128,14 @@ function openAvatarMenu(trigger) {
       <button class="am-item" data-action="cloud-sync">☁️ 同步到云端</button>
       <button class="am-item" data-action="avatar-export">📤 导出备份</button>
       <button class="am-item" data-action="avatar-import">📥 导入备份</button>
+      <button class="am-item" data-action="avatar-history">🕐 历史快照 / 回滚</button>
       <button class="am-item" data-action="avatar-switch">🔄 切换账号</button>
       <button class="am-item danger" data-action="avatar-signout">🚪 退出登录</button>`;
   } else {
     body = `
       <button class="am-item" data-action="avatar-export">📤 导出备份</button>
       <button class="am-item" data-action="avatar-import">📥 导入备份</button>
+      <button class="am-item" data-action="avatar-history">🕐 历史快照 / 回滚</button>
       <button class="am-item" data-action="avatar-switch">🔑 登录 / 注册</button>`;
   }
   menu.innerHTML = body;
@@ -1996,6 +2161,58 @@ function closeAvatarMenu() {
   if (m) m.remove();
   document.removeEventListener('click', avatarOutside, true);
 }
+
+/* ---------- 历史快照弹窗 ---------- */
+function fmtSnapTime(ms) {
+  try {
+    const d = new Date(ms);
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  } catch (_) { return '未知时间'; }
+}
+async function openSnapshotHistory() {
+  closeAvatarMenu();
+  const list = await listSnapshots();
+  if (!list.length) {
+    openModal(`<h2>🕐 历史快照</h2>
+      <p class="muted" style="font-size:13px;line-height:1.7">还没有快照。每次编辑、打开前、导入前都会自动留一份，最多保留 ${SNAP_MAX} 份。<br>快照存在本机浏览器里，独立于主数据，误删/被覆盖时可一键回滚。</p>
+      <div class="modal-actions"><button class="btn ghost" data-mclose>关闭</button></div>`);
+    return;
+  }
+  const rows = list.map((x, i) => {
+    const label = esc(x.label || '快照');
+    const time = fmtSnapTime(x.time);
+    const cnt = x.count || 0;
+    return `<div class="snap-row">
+      <div class="snap-main">
+        <b>${label}</b>
+        <small>${time} · 共 ${cnt} 项${i === 0 ? ' · 最新' : ''}</small>
+      </div>
+      <div class="snap-ops">
+        <button class="btn small" data-action="snap-restore" data-id="${esc(x.id)}">↩ 回滚</button>
+        <button class="btn ghost small" data-action="snap-delete" data-id="${esc(x.id)}">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+  openModal(`<h2>🕐 历史快照</h2>
+    <p class="muted" style="font-size:13px;margin:0 0 12px;line-height:1.7">回滚会用所选快照替换当前全部数据，并先把当前数据存一份「恢复前」快照（可再次回滚）。云端数据不受影响，回滚后按需点「同步到云端」。</p>
+    <div class="snap-list">${rows}</div>
+    <div class="modal-actions"><button class="btn ghost" data-mclose>关闭</button></div>`);
+}
+async function restoreFromHistory(id) {
+  const ok = await restoreSnapshot(id);
+  if (!ok) return toast('回滚失败：快照已失效');
+  closeModal();
+  render(); renderSyncStatus();
+  toast('已回滚到所选快照 ✅ 请确认数据后点「同步到云端」');
+}
+async function deleteFromHistory(id) {
+  if (!await askConfirm('确定删除这份历史快照吗？<small>删除后无法恢复</small>')) return;
+  const ok = await deleteSnapshot(id);
+  if (!ok) return toast('删除失败');
+  await openSnapshotHistory();
+  toast('已删除该快照');
+}
+
 async function switchAccount(isSwitch) {
   const sb = CLOUD ? (await sbClient().catch(() => null)) : null;
   if (sb) {
@@ -2042,12 +2259,13 @@ function importData() {
     const f = inp.files && inp.files[0];
     if (!f) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
         const parsed = JSON.parse(reader.result);
         const obj = parsed && parsed.state ? parsed.state : parsed; // 兼容“纯 state”与“带元信息”两种格式
         if (!obj || !Array.isArray(obj.works)) throw new Error('文件格式不正确（缺少 works 列表）');
         if (!confirm('导入会用备份文件覆盖当前所有数据，确定继续？\n（导入后建议立刻做一次云端保存）')) return;
+        await snapshotBeforeLoad('导入前自动留底'); // 覆盖前先留底，导入错了可回滚
         Store.state = Object.assign(DEFAULT_STATE(), obj);
         Store.normalize();
         Store.save();
@@ -2082,13 +2300,15 @@ async function afterLogin(sb) {
   registerSessionCache(sb);
   try { const { data: { session } } = await sb.auth.getSession(); SBToken = (session && session.access_token) || null; } catch (_) {}
   $('#loginMask') && ($('#loginMask').hidden = true);
+  // 登录前保护：先把本机当前数据存成快照，再加载云端，避免旧云端快照覆盖本机新数据时无从找回
+  await snapshotBeforeLoad('登录前自动留底');
   try {
     await withTimeout(Store.load(), 12000, '读取云端数据超时');
   } catch (e) {
     // 云端读取失败（含超时/网络）：不写回云端、退回本机数据，确保能进主页
     console.warn('[afterLogin] 云端读取失败，回退本机模式：', e);
     CLOUD = false; SBUser = null; Store._cloudLoaded = false;
-    try { await Store.load(); } catch (_) {}
+    try { await Store.load(); } catch (_) {} // 此处已回退本机，load 不会覆盖新数据，无需再留底
     finishBoot();
     return toast('云端数据读取失败，已用本机数据进入（未同步）：' + (e && e.message ? e.message : e));
   }
@@ -2110,6 +2330,8 @@ async function boot() {
     finishBoot();
     return;
   }
+  // 云端启动前保护：先把本机当前数据存成快照，再加载云端
+  await snapshotBeforeLoad('打开前自动留底');
   const sb = await sbClient();
   const { data: { session } } = await sb.auth.getSession();
   registerSessionCache(sb);

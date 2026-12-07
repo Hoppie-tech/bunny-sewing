@@ -396,6 +396,62 @@ select { cursor: pointer; }
 .preview-img { max-width: 100%; max-height: 160px; border-radius: 10px; margin-top: 10px; display: block; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 
+/* ===== 填写 + 下拉选择（历史规格） ===== */
+.combo-wrap { position: relative; width: 100%; }
+.combo-input {
+  width: 100%; padding: 10px 32px 10px 12px; box-sizing: border-box;
+  border: 1px solid var(--pink-200); border-radius: 10px;
+  font-size: 14px; color: var(--ink); background: #fff; outline: none;
+}
+.combo-input:focus { border-color: var(--pink-400); }
+.combo-input::placeholder { color: #b9a9b2; }
+.combo-arrow {
+  position: absolute; right: 2px; top: 50%; transform: translateY(-50%);
+  width: 28px; height: 32px; border: 0; background: transparent;
+  color: var(--pink-deep); font-size: 13px; cursor: pointer; border-radius: 8px;
+}
+.combo-arrow:active { background: var(--pink-50); }
+.combo-menu {
+  position: absolute; top: calc(100% + 4px); left: 0; right: 0;
+  max-height: 190px; overflow-y: auto; z-index: 65;
+  background: #fff; border: 1px solid var(--pink-200); border-radius: 10px;
+  box-shadow: var(--shadow); padding: 4px;
+}
+.combo-menu[hidden] { display: none !important; }
+.combo-opt {
+  display: block; width: 100%; text-align: left; padding: 8px 10px;
+  border: 0; background: transparent; border-radius: 7px;
+  font-size: 13px; color: var(--ink); cursor: pointer;
+}
+.combo-opt:hover, .combo-opt:active { background: var(--pink-50); }
+.combo-empty { padding: 10px; font-size: 12px; color: var(--ink-soft); text-align: center; }
+.spec-row .combo-wrap { width: 100%; }
+
+/* ===== 删除二次确认浮层（独立于编辑弹窗） ===== */
+.confirm-layer {
+  position: fixed; inset: 0; z-index: 120;
+  background: rgba(38, 18, 28, .45); backdrop-filter: blur(2px);
+  display: grid; place-items: center; padding: 24px;
+}
+.confirm-card {
+  width: 100%; max-width: 320px; background: #fff; border-radius: 18px;
+  padding: 22px 20px 18px; text-align: center; box-shadow: var(--shadow);
+}
+.confirm-ico { font-size: 30px; line-height: 1; }
+.confirm-msg { margin: 12px 0 18px; font-size: 15px; color: var(--ink); line-height: 1.6; word-break: break-all; }
+.confirm-msg small { display: block; margin-top: 6px; font-size: 12px; color: var(--ink-soft); }
+.confirm-ops { display: flex; gap: 10px; }
+.confirm-ops .btn { flex: 1; }
+.btn.confirm-danger { background: #e5484d; color: #fff; border-color: #e5484d; box-shadow: none; }
+
+/* ===== 历史快照列表 ===== */
+.snap-list { display: grid; gap: 10px; max-height: 52vh; overflow-y: auto; margin-top: 4px; }
+.snap-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 13px; background: var(--cream); border-radius: var(--radius); box-shadow: var(--shadow-sm); }
+.snap-main { min-width: 0; }
+.snap-main b { display: block; font-size: 14px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.snap-main small { display: block; font-size: 12px; color: var(--ink-soft); margin-top: 3px; }
+.snap-ops { display: flex; gap: 6px; flex: 0 0 auto; }
+
 /* ===== 图片裁剪器 ===== */
 .cropper-overlay {
   position: fixed; inset: 0; background: rgba(93, 75, 83, 0.45);
