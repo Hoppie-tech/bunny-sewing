@@ -637,7 +637,8 @@ function bindSection() {
       'combo-pick': () => {
         const wrap = t.closest('.combo-wrap'); if (!wrap) return;
         const inp = $('.combo-input', wrap);
-        if (inp) { inp.value = t.dataset.val || ''; inp.focus(); }
+        // 填入所选值后主动失焦，避免手机弹出输入键盘
+        if (inp) { inp.value = t.dataset.val || ''; inp.blur(); }
         const menu = $('.combo-menu', wrap); if (menu) menu.hidden = true;
       },
       // 左上角头像：点击弹出账号菜单
@@ -1606,6 +1607,7 @@ function comboOptions(kind) {
   if (kind === 'fabric-size') field('fabrics', 'size');
   if (kind === 'notion-category') field('notions', 'category');
   if (kind === 'notion-color') field('notions', 'color');
+  if (kind === 'channel') { PLATFORMS.forEach(push); field('fabrics', 'channel'); field('notions', 'channel'); }
   return vals;
 }
 // 输入框保持可自由填写；右侧 ▾ 展开历史值，点选即填入
@@ -1664,7 +1666,7 @@ function openFabricModal(editId) {
     <div class="field"><label>名称 *</label><input id="mName" value="${f ? esc(f.name) : ''}" placeholder="如：樱花粉雪纺" /></div>
     <div class="field-row">
       <div class="field"><label>风格</label>${comboInput('fabric-style', f ? f.style : '', '日系 / 法式 …', { id: 'mStyle' })}</div>
-      <div class="field"><label>购买渠道</label><select id="mChannel">${platformOptions(f ? f.channel : '')}</select></div>
+      <div class="field"><label>购买渠道</label>${comboInput('channel', f ? f.channel : '', '拼多多 / 淘宝 …', { id: 'mChannel' })}</div>
     </div>
     <div class="field"><label>购买链接（选填，仅记录用）</label><input id="mLink" value="${f ? esc(f.link || '') : ''}" placeholder="粘贴购买链接，仅作记录，不会自动识别" /></div>
     <div class="section-sub">颜色 / 规格明细 <span class="muted">同一种布料的不同颜色、尺寸各加一行，保存时各生成一条</span></div>
@@ -1691,7 +1693,7 @@ function openNotionModal(editId) {
     <div class="field"><label>名称 *</label><input id="mName" value="${n ? esc(n.name) : ''}" placeholder="如：珍珠扣" /></div>
     <div class="field-row">
       <div class="field"><label>类别</label>${comboInput('notion-category', n ? n.category : '', '扣子 / 拉链 / 花边 …', { id: 'mCategory' })}</div>
-      <div class="field"><label>购买渠道</label><select id="mChannel">${platformOptions(n ? n.channel : '')}</select></div>
+      <div class="field"><label>购买渠道</label>${comboInput('channel', n ? n.channel : '', '拼多多 / 淘宝 …', { id: 'mChannel' })}</div>
     </div>
     <div class="field"><label>购买链接（选填，仅记录用）</label><input id="mLink" value="${n ? esc(n.link || '') : ''}" placeholder="粘贴购买链接，仅作记录，不会自动识别" /></div>
     <div class="section-sub">规格明细 <span class="muted">不同颜色 / 尺寸的辅料各加一行，保存时各生成一条</span></div>
@@ -2116,26 +2118,30 @@ function renderSyncStatus() {
 async function forceCloudSync() {
   if (!(CLOUD && SBUser)) return toast('请先登录云端后再同步');
   if (!Store._cloudLoaded) return toast('云端尚未就绪，请稍候或刷新重试');
-  const sb = await sbClient();
-  if (!sb) return toast('⚠️ 云端库未就绪');
-  const { data: { user } } = await sb.auth.getUser();
-  if (!user) return toast('请先登录云端');
-  setSaveBtns('saving');
+  setSaveBtns('saving'); // 立即反馈，不放在任何 await 之后
+  const top = document.getElementById('topSync');
+  if (top) { top.textContent = '☁️ 同步中…'; top.dataset.saving = '1'; }
   const ts = new Date().toISOString();
   try {
-    await sb.from('sewing_state').upsert({ user_id: user.id, data: Store.state, updated_at: ts });
+    const sb = await sbClient();
+    if (!sb) throw new Error('云端库未就绪');
+    // 直接用登录后缓存的 SBUser.id，不再异步 getUser（避免网络波动时卡住/无提示）
+    const { error } = await sb.from('sewing_state').upsert({ user_id: SBUser.id, data: Store.state, updated_at: ts });
+    if (error) throw error;
     Store._updatedAt = ts; Store._lastCloudSync = ts;
     flashSynced(); renderSyncStatus();
     setSaveBtns('saved'); // 放在 renderSyncStatus 之后，避免重绘把「已保存」冲掉
     toast('已保存到云端 ☁️ ' + fmtSync(ts));
   } catch (e) {
     setSaveBtns('idle');
-    toast('⚠️ 云端保存失败，已保留在本机，请检查网络后重试');
+    renderSyncStatus(); // 失败也恢复顶栏状态文字，避免一直停在「同步中…」
+    console.warn('[forceCloudSync] 同步失败：', e);
+    toast('⚠️ 云端同步失败，数据已保留在本机：' + ((e && e.message) ? e.message.slice(0, 40) : '请检查网络后重试'));
   }
 }
 // 保存按钮的三态反馈：saving（保存中…）/ saved（✓ 已保存）/ idle（还原）
 function setSaveBtns(state) {
-  const btns = [document.querySelector('.sync-btn')].filter(Boolean);
+  const btns = [document.querySelector('.sync-btn'), document.querySelector('.am-item[data-action="cloud-sync"]')].filter(Boolean);
   btns.forEach(b => {
     if (state === 'saving') {
       b.textContent = '同步中…'; b.disabled = true; b.classList.add('busy');
