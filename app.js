@@ -395,6 +395,70 @@ async function deleteSnapshot(id) {
   } catch (_) { return false; }
 }
 
+/* ---------- 图片批量压缩（降低体积，规避云端 statement timeout） ---------- */
+// 递归收集 state 里所有 base64 图片字段的引用，便于原地替换
+function collectImageRefs(node, out) {
+  if (!node || typeof node !== 'object') return;
+  for (const k of Object.keys(node)) {
+    const v = node[k];
+    if (typeof v === 'string' && v.slice(0, 11) === 'data:image/') out.push({ o: node, k });
+    else if (v && typeof v === 'object') collectImageRefs(v, out);
+  }
+}
+// 单张压缩：等比缩到 ≤640×480，转 JPEG 0.72；失败或反而变大则保留原图
+function compressDataUrl(src) {
+  return new Promise(resolve => {
+    const im = new Image();
+    im.onload = () => {
+      try {
+        const w = im.naturalWidth || im.width, h = im.naturalHeight || im.height;
+        if (!w || !h) return resolve(src);
+        const scale = Math.min(1, 640 / w, 480 / h);
+        const tw = Math.max(1, Math.round(w * scale)), th = Math.max(1, Math.round(h * scale));
+        const cv = document.createElement('canvas');
+        cv.width = tw; cv.height = th;
+        const cx = cv.getContext('2d');
+        cx.fillStyle = '#fff'; cx.fillRect(0, 0, tw, th);
+        cx.drawImage(im, 0, 0, tw, th);
+        const out = cv.toDataURL('image/jpeg', 0.72);
+        resolve(out.length < src.length ? out : src);
+      } catch (_) { resolve(src); }
+    };
+    im.onerror = () => resolve(src);
+    im.src = src;
+  });
+}
+// 一键压缩：留底 → 逐张压缩 → 一次保存（会自动推云端）
+async function compressAllImages() {
+  closeAvatarMenu();
+  const refs = [];
+  collectImageRefs(Store.state, refs);
+  if (!refs.length) return toast('没有需要压缩的图片');
+  const before = refs.reduce((n, r) => n + String(r.o[r.k]).length, 0);
+  const mb = n => (n / 1048576).toFixed(1) + 'MB';
+  const ok = await askConfirm(
+    `将本机现有 <b>${refs.length}</b> 张图片统一压到 640×480（画质 72%），预计体积 ${mb(before)} → 约一半。<br><small>压缩前会自动留一份快照，可随时回滚；图片内容与其它数据不变。</small>`,
+    '开始压缩', false
+  );
+  if (!ok) return;
+  const backed = await saveSnapshot('压缩图片前自动留底', true);
+  toast(`🗜️ 正在压缩图片 0/${refs.length}，请稍候…`);
+  let after = 0, changed = 0;
+  for (let i = 0; i < refs.length; i++) {
+    const r = refs[i], src = r.o[r.k];
+    const out = await compressDataUrl(src);
+    r.o[r.k] = out;
+    after += out.length;
+    if (out !== src) changed++;
+    if ((i + 1) % 10 === 0 || i === refs.length - 1) toast(`🗜️ 正在压缩图片 ${i + 1}/${refs.length}…`);
+  }
+  Store._updatedAt = new Date().toISOString();
+  Store.save(); // 写本机 + 自动把压缩后的小包推到云端
+  render();
+  const pct = before ? Math.round((1 - after / before) * 100) : 0;
+  toast(`✅ 压缩完成：${changed} 张已缩小，${mb(before)} → ${mb(after)}（省 ${pct}%）${backed ? '，已留底' : ''}`);
+}
+
 /* ---------- 统计计算 ---------- */
 function computeStats() {
   const s = Store.state;
@@ -648,6 +712,7 @@ function bindSection() {
       'avatar-export': () => exportData(),
       'avatar-import': () => importData(),
       'avatar-history': () => openSnapshotHistory(),
+      'avatar-compress': () => compressAllImages(),
       'snap-restore': () => restoreFromHistory(t.dataset.id),
       'snap-delete': () => deleteFromHistory(t.dataset.id),
     }[a] || (() => {}))();
@@ -1385,12 +1450,13 @@ function openCropper(src, cb) {
   overlay.querySelector('#cropOk').onclick = () => {
     const { eff, left, top } = clamp();
     const sx = -left / eff, sy = -top / eff, sw = STAGE_W / eff, sh = STAGE_H / eff;
-    const OUT_W = 800, OUT_H = 600;
+    // 上传即压缩：640×480 / JPEG 0.72（比旧的 800×600 / 0.82 省约一半体积）
+    const OUT_W = 640, OUT_H = 480;
     const out = document.createElement('canvas');
     out.width = OUT_W; out.height = OUT_H;
     out.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, OUT_W, OUT_H);
     let data;
-    try { data = out.toDataURL('image/jpeg', 0.82); }
+    try { data = out.toDataURL('image/jpeg', 0.72); }
     catch (_) { data = src; }
     overlay.remove();
     cb(data);
@@ -1900,7 +1966,7 @@ function openRecordChooser(id) {
 }
 
 /* ---------- 删除二次确认（独立浮层，不打断正在编辑的表单） ---------- */
-function askConfirm(msg, okText = '确认删除') {
+function askConfirm(msg, okText = '确认删除', danger = true) {
   return new Promise(resolve => {
     const prev = document.getElementById('confirmLayer'); if (prev) prev.remove();
     const layer = document.createElement('div');
@@ -1911,7 +1977,7 @@ function askConfirm(msg, okText = '确认删除') {
       <div class="confirm-msg">${msg}</div>
       <div class="confirm-ops">
         <button type="button" class="btn ghost" data-c="0">取消</button>
-        <button type="button" class="btn confirm-danger" data-c="1">${okText}</button>
+        <button type="button" class="btn ${danger ? 'confirm-danger' : ''}" data-c="1">${okText}</button>
       </div>
     </div>`;
     document.body.appendChild(layer);
@@ -2220,6 +2286,7 @@ function openAvatarMenu(trigger) {
       <button class="am-item" data-action="avatar-export">📤 导出备份</button>
       <button class="am-item" data-action="avatar-import">📥 导入备份</button>
       <button class="am-item" data-action="avatar-history">🕐 历史快照 / 回滚</button>
+      <button class="am-item" data-action="avatar-compress">🗜️ 压缩图片省空间</button>
       <button class="am-item" data-action="avatar-switch">🔄 切换账号</button>
       <button class="am-item danger" data-action="avatar-signout">🚪 退出登录</button>`;
   } else {
@@ -2227,6 +2294,7 @@ function openAvatarMenu(trigger) {
       <button class="am-item" data-action="avatar-export">📤 导出备份</button>
       <button class="am-item" data-action="avatar-import">📥 导入备份</button>
       <button class="am-item" data-action="avatar-history">🕐 历史快照 / 回滚</button>
+      <button class="am-item" data-action="avatar-compress">🗜️ 压缩图片省空间</button>
       <button class="am-item" data-action="avatar-switch">🔑 登录 / 注册</button>`;
   }
   menu.innerHTML = body;
