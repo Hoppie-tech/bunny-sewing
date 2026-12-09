@@ -301,8 +301,16 @@ const Store = {
         if (!sb) return;
         const { data: { user } } = await sb.auth.getUser();
         if (!user) return;
-        try { await sb.from('sewing_state').upsert({ user_id: user.id, data: this.state, updated_at: ts }); Store._lastCloudSync = ts; flashSynced(); }
-        catch (_) { toast('⚠️ 云端保存失败，已保留在本机，请检查网络后重试'); }
+        try {
+          // 必须检查 error：upsert 的超时/权限错误是 {error} 返回，不会抛异常
+          // 旧版没检查，导致失败也把顶栏改成「已同步」，制造假象
+          const { error } = await sb.from('sewing_state').upsert({ user_id: user.id, data: this.state, updated_at: ts });
+          if (error) throw error;
+          Store._lastCloudSync = ts; flashSynced();
+        } catch (e) {
+          // 自动保存失败不刷屏：只保留本机，顶栏显示真实的上次同步时间；手动点同步会给明确提示
+          console.warn('[save] 自动同步到云端失败：', e);
+        }
       });
       return;
     }
@@ -2202,7 +2210,12 @@ async function forceCloudSync() {
     setSaveBtns('idle');
     renderSyncStatus(); // 失败也恢复顶栏状态文字，避免一直停在「同步中…」
     console.warn('[forceCloudSync] 同步失败：', e);
-    toast('⚠️ 云端同步失败，数据已保留在本机：' + ((e && e.message) ? e.message.slice(0, 40) : '请检查网络后重试'));
+    const msg = (e && e.message) ? e.message : '';
+    if (/timeout|timed?\s*out|超时/i.test(msg)) {
+      toast('⚠️ 云端写入超时（数据已留在本机）：请先点「压缩图片省空间」，若仍失败需在 Supabase 放宽 statement_timeout');
+    } else {
+      toast('⚠️ 云端同步失败，数据已保留在本机：' + (msg ? msg.slice(0, 40) : '请检查网络后重试'));
+    }
   }
 }
 // 保存按钮的三态反馈：saving（保存中…）/ saved（✓ 已保存）/ idle（还原）
