@@ -2314,12 +2314,10 @@ function openAvatarMenu(trigger) {
   document.body.appendChild(menu);
   const r = (trigger || document.getElementById('brandLogo')).getBoundingClientRect();
   menu.style.top = Math.round(r.bottom + 8) + 'px';
-  if (window.innerWidth <= 768) {
-    menu.style.right = '12px';
-    menu.style.left = 'auto';
-  } else {
-    menu.style.left = Math.round(r.left) + 'px';
-  }
+  // 统一左对齐：菜单贴近头像左侧展开，并防止超出屏幕右边缘
+  menu.style.right = 'auto';
+  const maxLeft = Math.max(12, window.innerWidth - menu.offsetWidth - 12);
+  menu.style.left = Math.max(12, Math.min(Math.round(r.left), maxLeft)) + 'px';
   // 点击菜单外部时关闭（捕获阶段，确保早于其它委托逻辑）
   setTimeout(() => document.addEventListener('click', avatarOutside, true), 0);
 }
